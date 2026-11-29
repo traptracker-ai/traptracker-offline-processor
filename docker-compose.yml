@@ -6,7 +6,7 @@ services:
     ports:
       - "8501:8501"
     volumes:
-      - ./models:/app/models
+      - ${TRAPTRACKER_MODELS:-./models}:/app/models
       - ./input:/app/input
       - ./output:/app/output
       - ./runs:/app/runs
