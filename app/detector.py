@@ -404,6 +404,18 @@ class CropClassifierONNX:
 
         # Optional class_groups metadata: {label: detector class it belongs under}.
         # TwoStageDetector uses it to keep each box's label within its detector class.
+        # Optional background_label metadata: a label meaning "no animal in this box".
+        # TwoStageDetector drops boxes the classifier gives it (DeepFaune UK v1.4+).
+        self.background_label = None
+        bg = meta.get('background_label')
+        if bg:
+            if str(bg) in self.classes:
+                self.background_label = str(bg)
+            else:
+                self.warnings.append(
+                    f'background_label {bg!r} in {Path(self.model_path).name} is not one of its '
+                    'classes; no boxes will be dropped as background.')
+
         self.class_groups = None
         groups = _parse_literal(meta.get('class_groups'))
         if groups is not None:
@@ -538,6 +550,9 @@ class TwoStageDetector:
                 d['class_id'] = c
                 d['species'] = label
                 d['confidence'] = round(prob, 6)
+        bg = self.classifier.background_label
+        if bg is not None:  # the classifier says there is no animal in the box
+            rows = [d for d in rows if d['species'] != bg]
         return rows
 
     def detect_image_array(self, image_bgr, filename='image'):
@@ -588,7 +603,7 @@ def species_labels(config):
     if config.get('pipeline') == 'two_stage':
         det = TwoStageDetector(config['model_path'], config['classifier_path'],
                                config.get('classifier_classes_path', ''), providers=cpu)
-        labels = list(det.classifier.classes)
+        labels = [c for c in det.classifier.classes if c != det.classifier.background_label]
         if det.classify_ids is not None:
             labels += [c for i, c in enumerate(det.detector.classes) if i not in det.classify_ids]
     else:
