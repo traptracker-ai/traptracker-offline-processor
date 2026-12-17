@@ -125,6 +125,24 @@ Detections are streamed to:
 runs/<run_id>/detections.csv
 ```
 
+Every image examined, and every sampled video frame, is recorded in:
+
+```text
+runs/<run_id>/frames.csv
+```
+
+This record includes frames with **no detections**. `detections.csv` shows where animals were found, and `frames.csv` shows everywhere the model looked: its effort. Absence and occupancy analyses need that, because "nothing detected" means something only if you know the camera was examined.
+
+Each row gives:
+- the `filename`, which matches `detections.csv`;
+- a `status` of `ok` or `failed`;
+- `n_detections`, the distinct `species` found and `max_confidence`;
+- the EXIF `datetime_original` for images;
+- `video_file`, `frame_number` and `timestamp_seconds` for video frames;
+- the `source_path`.
+
+TrapTracker Warrant imports it directly. Download it from the run page with **Frames CSV**.
+
 Each handled file is recorded in:
 
 ```text
