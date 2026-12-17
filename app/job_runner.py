@@ -38,6 +38,29 @@ CSV_FIELDS = [
     'source_path',
 ]
 
+# frames.csv: one row per image examined or video frame sampled, INCLUDING those with no
+# detections. detections.csv only says where animals were found; this says where the model
+# looked and found nothing, which is what absence and effort analyses need (e.g. TrapTracker
+# Warrant). Same naming as detections.csv: 'filename' joins the two. Add new columns only at
+# the end, as for CSV_FIELDS, because a resume keeps the existing header.
+FRAME_FIELDS = [
+    'filename', 'source_type', 'status', 'n_detections', 'species', 'max_confidence',
+    'datetime_original', 'video_file', 'frame_number', 'timestamp_seconds', 'source_path', 'error',
+]
+
+
+def _frame_row(filename, source_type, dets, *, status='ok', error='', datetime_original='',
+               video_file='', frame_number='', timestamp_seconds='', source_path=''):
+    """One frames.csv row: what was examined, and a summary of what (if anything) was found."""
+    species = sorted({str(d.get('species', '')) for d in dets if d.get('species')})
+    confs = [float(d['confidence']) for d in dets if d.get('confidence') not in (None, '')]
+    return {'filename': filename, 'source_type': source_type, 'status': status,
+            'n_detections': len(dets), 'species': ';'.join(species),
+            'max_confidence': round(max(confs), 6) if confs else '',
+            'datetime_original': datetime_original or '', 'video_file': video_file,
+            'frame_number': frame_number, 'timestamp_seconds': timestamp_seconds,
+            'source_path': source_path, 'error': error or ''}
+
 
 def _persist(job_id, snapshot):
     run_dir = snapshot.get('run_dir')
@@ -251,16 +274,18 @@ def _process_image_batch(detector, items, run_dir, annotate_if):
     `annotate_if(dets)` decides whether an image's annotated copy is saved
     (None = never).
 
-    Returns a list of (path, relname, dets, error) in the same order as
-    `items`, so the caller can record each one exactly as it would a
+    Returns a list of (path, relname, dets, error, frames) in the same order
+    as `items`, so the caller can record each one exactly as it would a
     single-image result -- a decode failure for one file does not drop the
-    rest of the batch.
+    rest of the batch. `frames` is the image's frames.csv row (a list of one).
     """
     images, ok_items, results = [], [], [None] * len(items)
     for i, (path, relname) in enumerate(items):
         img = cv2.imread(str(path))
         if img is None:
-            results[i] = (path, relname, [], 'OpenCV could not read image')
+            err = 'OpenCV could not read image'
+            results[i] = (path, relname, [], err,
+                          [_frame_row(relname, 'image', [], status='failed', error=err, source_path=str(path))])
             continue
         images.append(img)
         ok_items.append((i, path, relname))
@@ -276,7 +301,9 @@ def _process_image_batch(detector, items, run_dir, annotate_if):
 
         for (i, path, relname), img, dets in zip(ok_items, images, batch_dets):
             if dets is None:
-                results[i] = (path, relname, [], batch_error)
+                results[i] = (path, relname, [], batch_error,
+                              [_frame_row(relname, 'image', [], status='failed', error=batch_error,
+                                          source_path=str(path))])
                 continue
             dt = exif_datetime(path)
             for d in dets:
@@ -290,7 +317,8 @@ def _process_image_batch(detector, items, run_dir, annotate_if):
                 ok = cv2.imwrite(str(out.with_suffix('.jpg')), ann)
                 if not ok:
                     cv2.imwrite(str(out.with_suffix('.png')), ann)
-            results[i] = (path, relname, dets, None)
+            results[i] = (path, relname, dets, None,
+                          [_frame_row(relname, 'image', dets, datetime_original=dt, source_path=str(path))])
 
     return results
 
@@ -301,6 +329,7 @@ def _process_video(detector, path, relname, run_dir, annotate_if, frame_stride, 
     if not cap.isOpened():
         raise ValueError('OpenCV could not open video')
     rows = []
+    frames = []   # one frames.csv row per sampled frame, with or without detections
     frame_i = 0
     annotated_count = 0
     written = []  # annotated frame files, so a caller can discard them
@@ -335,15 +364,18 @@ def _process_video(detector, path, relname, run_dir, annotate_if, frame_stride, 
                     written.append(out)
                 annotated_count += 1
             rows.extend(dets)
+            frames.append(_frame_row(name, 'video', dets, video_file=relname, frame_number=frame_i,
+                                     timestamp_seconds=round(ts, 3), source_path=str(path)))
             frame_i += 1
     finally:
         cap.release()
-    return rows, written
+    return rows, written, frames
 
 
 def _run(job_id, config):
     run_dir = Path(config['runs_dir']) / job_id
     csv_path = run_dir / 'detections.csv'
+    frames_path = run_dir / 'frames.csv'
     fail_path = run_dir / 'failed_files.csv'
     manifest_path = run_dir / 'manifest.jsonl'
     match_path = run_dir / 'matched_files.csv'
@@ -406,6 +438,20 @@ def _run(job_id, config):
         if not csv_exists:
             writer.writeheader()
             csv_f.flush()
+        # frames.csv follows the same append/resume rules. A run started before this file
+        # existed gets it on resume, covering only the files processed from then on.
+        frames_exists = frames_path.exists() and frames_path.stat().st_size > 0
+        frame_fields = FRAME_FIELDS
+        if frames_exists:
+            with open(frames_path, 'r', newline='', encoding='utf-8') as f:
+                header = next(csv.reader(f), None)
+            if header:
+                frame_fields = header
+        frames_f = open(frames_path, 'a', newline='', encoding='utf-8')
+        frame_writer = csv.DictWriter(frames_f, fieldnames=frame_fields, extrasaction='ignore')
+        if not frames_exists:
+            frame_writer.writeheader()
+            frames_f.flush()
         manifest_f = open(manifest_path, 'a', encoding='utf-8')
 
         # Optional: copy original videos (and optionally images) that contain
@@ -464,10 +510,13 @@ def _run(job_id, config):
 
         last_ui = 0.0
 
-        def _record(path, relname, file_dets, error):
+        def _record(path, relname, file_dets, error, frames):
             """Common bookkeeping for one finished file, whether it came out
             of an image batch or the per-frame video path: write its
-            detections, update the manifest, and throttle UI/status writes.
+            detections and its examined frames, update the manifest, and
+            throttle UI/status writes. Frames are written here, with the
+            manifest line, so frames.csv never lists a file the manifest
+            does not (a stopped video or a dropped batch writes neither).
             Does NOT flush -- the caller flushes once per batch instead of
             once per file, since fsync-ing after every single file is most
             of the I/O cost at large scale and buys little durability a
@@ -484,6 +533,8 @@ def _run(job_id, config):
                     writer.writerow(d)
                     counter[d.get('species', '')] += 1
                 detections += len(file_dets)
+            for fr in frames:
+                frame_writer.writerow(fr)
             _copy_matches(path, relname, file_dets)
             manifest_f.write(json.dumps({'path': spath, 'ok': error is None,
                                          'error': error, 'n': len(file_dets)}) + '\n')
@@ -514,27 +565,29 @@ def _run(job_id, config):
                 if ext in IMAGE_EXTS:
                     image_batch.append((path, _safe_rel(path, root)))
                     if len(image_batch) >= batch_size:
-                        for p, relname, dets, error in _process_image_batch(detector, image_batch, run_dir, annotate_if):
-                            _record(p, relname, dets, error)
+                        for p, relname, dets, error, frames in _process_image_batch(detector, image_batch, run_dir, annotate_if):
+                            _record(p, relname, dets, error, frames)
                         image_batch = []
                         csv_f.flush()
+                        frames_f.flush()
                         manifest_f.flush()
                     continue
 
                 # A non-image file ends the current run of batched images.
                 if image_batch:
-                    for p, relname, dets, error in _process_image_batch(detector, image_batch, run_dir, annotate_if):
-                        _record(p, relname, dets, error)
+                    for p, relname, dets, error, frames in _process_image_batch(detector, image_batch, run_dir, annotate_if):
+                        _record(p, relname, dets, error, frames)
                     image_batch = []
                     csv_f.flush()
+                    frames_f.flush()
                     manifest_f.flush()
 
                 if ext in VIDEO_EXTS:
                     relname = _safe_rel(path, root)
-                    file_dets, error = [], None
+                    file_dets, error, frames = [], None, []
                     try:
-                        file_dets, written = _process_video(detector, path, relname, run_dir, annotate_if,
-                                                            frame_stride, stop_event=stop_event)
+                        file_dets, written, frames = _process_video(detector, path, relname, run_dir, annotate_if,
+                                                                    frame_stride, stop_event=stop_event)
                         if annotate == 'matches' and written and not any(
                                 hits >= copy_min_frames
                                 for hits, _ in _match_species(file_dets, copy_species, copy_min_conf).values()):
@@ -551,17 +604,22 @@ def _run(job_id, config):
                         break
                     except Exception as e:
                         error = str(e)
-                    _record(path, relname, file_dets, error)
+                        frames = [_frame_row(relname, 'video', [], status='failed', error=error,
+                                             video_file=relname, source_path=str(path))]
+                    _record(path, relname, file_dets, error, frames)
                     csv_f.flush()
+                    frames_f.flush()
                     manifest_f.flush()
 
             if image_batch:
-                for p, relname, dets, error in _process_image_batch(detector, image_batch, run_dir, annotate_if):
-                    _record(p, relname, dets, error)
+                for p, relname, dets, error, frames in _process_image_batch(detector, image_batch, run_dir, annotate_if):
+                    _record(p, relname, dets, error, frames)
         finally:
             csv_f.flush()
+            frames_f.flush()
             manifest_f.flush()
             csv_f.close()
+            frames_f.close()
             manifest_f.close()
             if match_f:
                 match_f.close()
@@ -595,7 +653,7 @@ def _run(job_id, config):
             done = dict(status='complete', progress=100, message='Complete')
         _set(job_id, **done,
              detections=detections, failed=failures_count, copied=len(copied_paths),
-             csv=str(csv_path), failed_csv=str(fail_path),
+             csv=str(csv_path), frames_csv=str(frames_path), failed_csv=str(fail_path),
              matched_csv=str(match_path) if copy_dir else '',
              summary=summary, completed=time.strftime('%Y-%m-%d %H:%M:%S'))
     except _Stopped:

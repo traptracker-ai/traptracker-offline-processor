@@ -303,13 +303,13 @@ def download(job_id, kind):
             make_zip(base, zip_path)
         return send_file(zip_path, as_attachment=True)
 
-    key = {'csv': 'csv', 'failed': 'failed_csv', 'matched': 'matched_csv'}.get(kind)
+    key = {'csv': 'csv', 'frames': 'frames_csv', 'failed': 'failed_csv', 'matched': 'matched_csv'}.get(kind)
     if not key:
         abort(404)
     path = job.get(key)
-    if kind == 'matched' and not path:
+    if kind in ('matched', 'frames') and not path:
         # Available while the run is still going, not only once it completes.
-        path = str(base / 'matched_files.csv')
+        path = str(base / ('matched_files.csv' if kind == 'matched' else 'frames.csv'))
     if not path or not Path(path).exists():
         abort(404)
     rp = Path(path).resolve()
